@@ -2,6 +2,8 @@
 
 A generic, **zero-dependency** Rust filter that converts semi-translucent chat backgrounds in games or apps into a high-contrast opaque backdrop (`#000000` or `#FFFFFF`).
 
+![alt text](filter_demo.png "Result demo")
+
 ## Benchmark (5-run average · 260 samples)
 
 **Normalized average latency: `0.31 ms` per `100×100 px` (10,000 px²)** · Overall average: **`8.34 ms`** (`p50: 8.31 ms` · `p90: 10.69 ms` · `p95: 11.18 ms` · `min: 4.69 ms`).

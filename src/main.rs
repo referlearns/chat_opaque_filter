@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_w: u32 = processed.iter().map(|img| img.width()).sum();
     let max_h: u32 = processed.iter().map(|img| img.height()).max().unwrap_or(0);
 
-    let mut canvas = RgbaImage::from_pixel(total_w, max_h, Rgba([0, 0, 0, 255]));
+    let mut canvas = RgbaImage::from_pixel(total_w, max_h, Rgba([0, 255, 0, 255]));
     let mut x_offset: i64 = 0;
     for img in &processed {
         imageops::replace(&mut canvas, img, x_offset, 0);
