@@ -34,6 +34,38 @@ let mut filter = ChatOpaqueFilter::new(FilterConfig::default());
 let polarity = filter.filter_bgra_in_place(&mut frame_bgra, width, height);
 ```
 
+## Configuration
+
+Use `FilterConfig::default()` for the calibrated defaults, `FilterConfig::with_intensity(0.0..=1.0)` for a single aggressiveness knob (`0.5` = default, `< 0.5` = gentler for faint text, `> 0.5` = stricter on busy 2D/3D scenes), or tune individual fields directly (also editable at runtime via `filter.config_mut()`):
+
+```rust
+let mut cfg = FilterConfig::with_intensity(0.7);
+cfg.enable_bubbles = false; // faster on bubble-less chats (LoL, WoW, RS3)
+cfg.max_threads = Some(4);  // cap CPU threads to avoid competing with the game
+let mut filter = ChatOpaqueFilter::new(cfg);
+```
+
+| Parameter | Default | Purpose |
+| :--- | :--- | :--- |
+| `text_strong_threshold` | `36` | Local contrast threshold for text stroke cores (higher removes more background noise). |
+| `text_soft_threshold` | `12` | Soft contrast threshold for anti-aliasing around strokes (key for CJK legibility). |
+| `blur_radius_scale` | `0.018` | Local background blur kernel ratio relative to `min(width, height)`. |
+| `backdrop_luma_split` | `128` | Median luminance split between `Dark` and `Light` backdrop modes. |
+| `override_polarity` | `None` | Forces `Dark` or `Light` polarity manually instead of auto-detecting. |
+| `override_opaque_rgb` | `None` | Custom opaque fill color `[R, G, B]` instead of auto `#000000` / `#FFFFFF`. |
+| `enable_speckle_filter` | `true` | Toggles horizontal word-cluster suppression of stray background speckles. |
+| `speckle_min_word_ratio` | `0.00004` | Minimum area fraction for a word cluster to survive speckle suppression. |
+| `enable_bubbles` | `true` | Toggles opaque speech-bubble detection (disable for extra speed on bubble-less chats). |
+| `bubble_color_tolerance` | `6` | Max per-channel tolerance relative to the seed pixel when growing a bubble. |
+| `max_bubble_color_std` | `3.0` | Max per-channel standard deviation allowed inside a uniform UI bubble fill. |
+| `min_bubble_fill_ratio` | `0.58` | Minimum bounding-box compactness required to accept a speech bubble. |
+| `min_bubble_ratio` / `max_bubble_ratio` | `0.0012` / `0.25` | Min and max frame area fractions for valid speech bubbles and highlight banners. |
+| `enable_banners` | `true` | Toggles detection of horizontal highlighted/megaphone bars with inverted text. |
+| `enable_stickers` | `true` | Toggles preservation of large non-text UI blocks (stickers/emojis). |
+| `min_sticker_ratio` | `0.005` | Minimum frame area fraction to keep a sticker/emoji block. |
+| `downsample_pixel_threshold` | `300_000` | Pixel count above which the `1/2×` auxiliary grid is used (`usize::MAX` forces `1×`, `0` always uses `1/2×`). |
+| `max_threads` | `None` | Caps worker threads (`None` = auto, clamped to `1..=8`). |
+
 ## Running the Benchmark
 
 Place chat-cropped screenshots in `input/input_X.png` and run:

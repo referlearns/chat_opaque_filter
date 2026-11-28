@@ -51,25 +51,53 @@ pub enum PixelFormat {
 }
 
 /// Configuration for the generic chat filter.
+///
+/// `FilterConfig::default()` preserves the exact calibrated defaults. For a simple
+/// single-slider UI, use [`FilterConfig::with_intensity`].
 #[derive(Debug, Clone)]
 pub struct FilterConfig {
     /// Strong per-channel local contrast (`|pixel - local_blur|`) for text stroke cores.
+    /// Higher values remove more background noise; lower values keep fainter text.
     pub text_strong_threshold: i32,
     /// Soft local contrast used to preserve anti-aliasing around strong strokes
     /// (essential to avoid eroding Japanese, Korean, and Chinese glyphs).
     pub text_soft_threshold: i32,
+    /// Local background blur kernel ratio relative to `min(width, height)` (default `0.018`).
+    pub blur_radius_scale: f32,
+    /// Luminance cutoff separating `Dark` vs `Light` translucent backdrops (default `128`).
+    pub backdrop_luma_split: i32,
+    /// Optional manual backdrop polarity override; when `None`, auto-detects from median luma.
+    pub override_polarity: Option<BackdropPolarity>,
+    /// Optional explicit opaque RGB fill color; when `None`, auto-selects `#000000` or `#FFFFFF`.
+    pub override_opaque_rgb: Option<[u8; 3]>,
+    /// Enable horizontal word-cluster speckle suppression (default `true`).
+    pub enable_speckle_filter: bool,
+    /// Minimum pixel area fraction for a word cluster to survive speckle suppression.
+    pub speckle_min_word_ratio: f32,
+    /// Enable opaque speech-bubble detection (default `true`).
+    /// Disabling on bubble-less chats (e.g., LoL, WoW, RS3) further reduces latency.
+    pub enable_bubbles: bool,
     /// Maximum per-channel tolerance relative to the seed pixel when growing a speech bubble.
     pub bubble_color_tolerance: i32,
     /// Maximum allowed per-channel standard deviation inside a uniform UI bubble fill.
     pub max_bubble_color_std: f32,
+    /// Minimum bounding-box fill ratio to accept a compact speech bubble (default `0.58`).
+    pub min_bubble_fill_ratio: f32,
     /// Minimum area fraction (`width * height`) to accept an opaque bubble or highlight banner.
     pub min_bubble_ratio: f32,
     /// Maximum area fraction to avoid classifying the entire background as a bubble.
     pub max_bubble_ratio: f32,
+    /// Enable horizontal highlight/megaphone banner detection (default `true`).
+    pub enable_banners: bool,
+    /// Enable large non-text UI block preservation (stickers/emojis) (default `true`).
+    pub enable_stickers: bool,
     /// Minimum area fraction to preserve large non-text UI blocks (stickers/emojis).
     pub min_sticker_ratio: f32,
-    /// Optional explicit opaque RGB fill color; when `None`, auto-selects black or white.
-    pub override_opaque_rgb: Option<[u8; 3]>,
+    /// Pixel count above which the `1/2x` auxiliary grid is enabled (default `300_000`).
+    /// Set to `usize::MAX` for full `1x` precision or `0` to always use `1/2x`.
+    pub downsample_pixel_threshold: usize,
+    /// Optional cap on worker threads used by `std::thread::scope` (`None` = auto, clamped to 1..=8).
+    pub max_threads: Option<usize>,
 }
 
 impl Default for FilterConfig {
@@ -77,13 +105,55 @@ impl Default for FilterConfig {
         Self {
             text_strong_threshold: 36,
             text_soft_threshold: 12,
+            blur_radius_scale: 0.018,
+            backdrop_luma_split: 128,
+            override_polarity: None,
+            override_opaque_rgb: None,
+            enable_speckle_filter: true,
+            speckle_min_word_ratio: 0.00004,
+            enable_bubbles: true,
             bubble_color_tolerance: 6,
             max_bubble_color_std: 3.0,
+            min_bubble_fill_ratio: 0.58,
             min_bubble_ratio: 0.0012,
             max_bubble_ratio: 0.25,
+            enable_banners: true,
+            enable_stickers: true,
             min_sticker_ratio: 0.005,
-            override_opaque_rgb: None,
+            downsample_pixel_threshold: 300_000,
+            max_threads: None,
         }
+    }
+}
+
+impl FilterConfig {
+    /// Builds a config scaled by a single normalized `intensity` knob in `0.0..=1.0`:
+    /// - `0.5` -> exact [`FilterConfig::default()`] values.
+    /// - `< 0.5` -> gentler (keeps fainter text and softer edges).
+    /// - `> 0.5` -> more aggressive (cleans busier 2D/3D backgrounds).
+    #[allow(dead_code)]
+    pub fn with_intensity(intensity: f32) -> Self {
+        let t = intensity.clamp(0.0, 1.0);
+        let mut cfg = Self::default();
+        // 0.0 -> 22, 0.5 -> 36, 1.0 -> 64
+        cfg.text_strong_threshold = if t <= 0.5 {
+            (22.0 + (t / 0.5) * 14.0).round() as i32
+        } else {
+            (36.0 + ((t - 0.5) / 0.5) * 28.0).round() as i32
+        };
+        // 0.0 -> 8, 0.5 -> 12, 1.0 -> 22
+        cfg.text_soft_threshold = if t <= 0.5 {
+            (8.0 + (t / 0.5) * 4.0).round() as i32
+        } else {
+            (12.0 + ((t - 0.5) / 0.5) * 10.0).round() as i32
+        };
+        // 0.0 -> 0.00002, 0.5 -> 0.00004, 1.0 -> 0.00010
+        cfg.speckle_min_word_ratio = if t <= 0.5 {
+            0.00002 + (t / 0.5) * 0.00002
+        } else {
+            0.00004 + ((t - 0.5) / 0.5) * 0.00006
+        };
+        cfg
     }
 }
 
@@ -133,10 +203,11 @@ pub struct ChatOpaqueFilter {
 
 impl ChatOpaqueFilter {
     pub fn new(config: FilterConfig) -> Self {
-        let num_threads = thread::available_parallelism()
+        let auto_threads = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 8);
+        let num_threads = config.max_threads.unwrap_or(auto_threads).max(1);
         Self {
             config,
             num_threads,
@@ -236,12 +307,13 @@ impl ChatOpaqueFilter {
 
         // Adaptive downsampling for the auxiliary `ds` grid:
         // > 300k px -> 1/2x (4x fewer pixels, best balance between sharpness and speed), else -> 1x
-        let shift: usize = if n > 300_000 { 1 } else { 0 };
+        let shift: usize = if n > self.config.downsample_pixel_threshold { 1 } else { 0 };
         let scale: usize = 1 << shift;
         let dw = (width + scale - 1) >> shift;
         let dh = (height + scale - 1) >> shift;
         let dn = dw * dh;
-        let threads = if n >= 200_000 { self.num_threads } else { 1 };
+        let active_threads = self.config.max_threads.unwrap_or(self.num_threads).max(1);
+        let threads = if n >= 200_000 { active_threads } else { 1 };
 
         self.ensure_buffers(width, height, dw, dh);
 
@@ -285,12 +357,14 @@ impl ChatOpaqueFilter {
             histogram_median(&hist_g, dn) as i32,
             histogram_median(&hist_b, dn) as i32,
         ];
-        let is_dark_bg = bg_luma < 128;
-        let polarity = if is_dark_bg {
-            BackdropPolarity::Dark
-        } else {
-            BackdropPolarity::Light
-        };
+        let polarity = self.config.override_polarity.unwrap_or(
+            if bg_luma < self.config.backdrop_luma_split {
+                BackdropPolarity::Dark
+            } else {
+                BackdropPolarity::Light
+            },
+        );
+        let is_dark_bg = polarity == BackdropPolarity::Dark;
         let opaque_rgb = self.config.override_opaque_rgb.unwrap_or(if is_dark_bg {
             [0, 0, 0]
         } else {
@@ -298,7 +372,7 @@ impl ChatOpaqueFilter {
         });
 
         // 2. Separable row-major RGB box blur on `ds_rgb`
-        let blur_k = ((dw.min(dh) * 18) / 1000).clamp(5, 11) | 1;
+        let blur_k = ((dw.min(dh) as f32 * self.config.blur_radius_scale) as usize).clamp(5, 11) | 1;
         let blur_r = blur_k / 2;
         box_blur_rgb_row_major(
             &self.ds_rgb,
@@ -371,7 +445,12 @@ impl ChatOpaqueFilter {
         );
 
         // 3b. Isolated-speckle suppression on the `ds` grid
-        self.suppress_isolated_speckles_ds();
+        if self.config.enable_speckle_filter {
+            self.suppress_isolated_speckles_ds();
+        } else {
+            self.ds_word_keep[..dn].fill(1);
+            self.ds_tc[..dn].copy_from_slice(&self.ds_tc_raw[..dn]);
+        }
 
         // OPTIONAL IMPROVEMENT 1 (single-frame, 100% generic and adaptive):
         // On highly transparent chats over busy 2D/pixel-art scenes with sharp local contrast (e.g., MapleStory),
@@ -386,13 +465,19 @@ impl ChatOpaqueFilter {
         //      discarding scattered patches that do not belong to any chat row.
 
         // 4. Generic opaque speech-bubble detection + morphological opening on `ds`
-        self.detect_opaque_bubbles_ds(bg_med);
+        if self.config.enable_bubbles {
+            self.detect_opaque_bubbles_ds(bg_med);
+        }
 
         // 4b. Preserve horizontal highlight/megaphone banners containing inverted-contrast text
-        self.detect_highlight_banners_ds();
+        if self.config.enable_banners {
+            self.detect_highlight_banners_ds();
+        }
 
         // 5. Preserve large non-text UI blocks (stickers/emojis) outside bubbles
-        self.detect_stickers_ds();
+        if self.config.enable_stickers {
+            self.detect_stickers_ds();
+        }
 
         for idx in 0..dn {
             if self.ds_bubble_mask[idx] != 0 {
@@ -504,7 +589,7 @@ impl ChatOpaqueFilter {
         let n = w * h;
         let rx = (w / 90).clamp(2, 8);
         let ry = (h / 200).clamp(1, 3);
-        let min_word_px = ((n as f32 * 0.00004) as usize).max(4);
+        let min_word_px = ((n as f32 * self.config.speckle_min_word_ratio) as usize).max(4);
 
         dilate_box_row_major(
             &self.ds_tc_raw,
@@ -841,7 +926,7 @@ impl ChatOpaqueFilter {
                 let fill_ratio = (filled_area as f32) / ((cbw * cbh) as f32);
                 let min_text = ((filled_area * 2) / 100).max(4);
 
-                if fill_ratio >= 0.58 && text_total >= min_text && (text_in_holes >= 4 || clipped_vert)
+                if fill_ratio >= self.config.min_bubble_fill_ratio && text_total >= min_text && (text_in_holes >= 4 || clipped_vert)
                 {
                     for ly in 0..bh {
                         let global_row = (min_y + ly) * w + min_x;
