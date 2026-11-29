@@ -2,7 +2,7 @@
 
 A generic, **zero-dependency** Rust filter that converts semi-translucent chat backgrounds in games or apps into a high-contrast opaque backdrop (`#000000` or `#FFFFFF`).
 
-![alt text](filter_demo.png "Result demo")
+
 
 ## Benchmark (5-run average · 260 samples)
 
@@ -55,9 +55,12 @@ let mut filter = ChatOpaqueFilter::new(cfg);
 | `override_opaque_rgb` | `None` | Custom opaque fill color `[R, G, B]` instead of auto `#000000` / `#FFFFFF`. |
 | `enable_speckle_filter` | `true` | Toggles horizontal word-cluster suppression of stray background speckles. |
 | `speckle_min_word_ratio` | `0.00004` | Minimum area fraction for a word cluster to survive speckle suppression. |
+| `min_cluster_fg_contrast` | `68` | Minimum peak global contrast (2nd highest per-channel delta from `bg_luma`) for a word cluster outside contrasting bubbles to survive; removes attenuated background text without eroding CJK strokes (`0` to disable, scaled by `with_intensity`). |
+| `drop_clipped_edge_slivers` | `true` | Discards ultra-thin text slivers (`<= 2` `ds` px tall) clipped at the top or bottom border of the crop. |
 | `enable_bubbles` | `true` | Toggles opaque speech-bubble detection (disable for extra speed on bubble-less chats). |
 | `bubble_color_tolerance` | `6` | Max per-channel tolerance relative to the seed pixel when growing a bubble. |
 | `max_bubble_color_std` | `3.0` | Max per-channel standard deviation allowed inside a uniform UI bubble fill. |
+| `min_bubble_luma_delta` | `18` | Minimum directional luminance separation from `bg_luma` for border-touching bubble candidates; prevents dark/shadowed edge patches from being misclassified as bubbles while keeping interior dark-grey bubbles. |
 | `min_bubble_fill_ratio` | `0.58` | Minimum bounding-box compactness required to accept a speech bubble. |
 | `min_bubble_ratio` / `max_bubble_ratio` | `0.0012` / `0.25` | Min and max frame area fractions for valid speech bubbles and highlight banners. |
 | `enable_banners` | `true` | Toggles detection of horizontal highlighted/megaphone bars with inverted text. |

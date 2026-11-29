@@ -2,7 +2,7 @@
 
 Filtro genérico en Rust **sin dependencias externas** para convertir fondos semi-traslúcidos de chats en videojuegos o apps en un fondo opaco de alto contraste (`#000000` o `#FFFFFF`).
 
-![alt text](filter_demo.png "Result demo")
+
 
 ## Características
 
@@ -41,9 +41,12 @@ let mut filter = ChatOpaqueFilter::new(cfg);
 | `override_opaque_rgb` | `None` | Color opaco personalizado `[R, G, B]` en vez de `#000000` / `#FFFFFF` automáticos. |
 | `enable_speckle_filter` | `true` | Activa la supresión de motas aisladas por agrupación horizontal de palabras. |
 | `speckle_min_word_ratio` | `0.00004` | Fracción mínima de área para conservar un bloque de palabra frente al ruido. |
+| `min_cluster_fg_contrast` | `68` | Contraste pico global mínimo (2.º mayor delta por canal respecto a `bg_luma`) para conservar un clúster de palabra fuera de burbujas contrastadas; elimina texto atenuado detrás del chat sin erosionar trazos CJK (`0` para desactivar, escalado por `with_intensity`). |
+| `drop_clipped_edge_slivers` | `true` | Descarta tiras muy finas de texto (`<= 2` px en `ds`) cortadas en el borde superior o inferior del recorte. |
 | `enable_bubbles` | `true` | Activa la detección de burbujas opacas (desactívalo para ganar velocidad en chats sin burbujas). |
 | `bubble_color_tolerance` | `6` | Tolerancia máxima por canal respecto a la semilla al expandir una burbuja. |
 | `max_bubble_color_std` | `3.0` | Desviación estándar máxima por canal permitida dentro del relleno uniforme de una burbuja. |
+| `min_bubble_luma_delta` | `18` | Separación direccional mínima de luminancia respecto a `bg_luma` para candidatas de burbuja que tocan los bordes; evita clasificar manchas oscuras del fondo como burbujas sin afectar burbujas grises interiores. |
 | `min_bubble_fill_ratio` | `0.58` | Compacidad mínima del *bounding box* para aceptar una burbuja de chat. |
 | `min_bubble_ratio` / `max_bubble_ratio` | `0.0012` / `0.25` | Fracciones mínima y máxima de área del frame para burbujas y barras resaltadas. |
 | `enable_banners` | `true` | Activa la detección de franjas/megáfonos horizontales resaltados con texto invertido. |

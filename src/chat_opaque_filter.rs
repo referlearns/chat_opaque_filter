@@ -74,6 +74,14 @@ pub struct FilterConfig {
     pub enable_speckle_filter: bool,
     /// Minimum pixel area fraction for a word cluster to survive speckle suppression.
     pub speckle_min_word_ratio: f32,
+    /// Minimum peak global contrast (2nd highest per-channel delta from `bg_luma`) required for
+    /// a word cluster outside contrasting bubbles to survive speckle suppression (default `68`).
+    /// Eliminates attenuated background/3D-world text behind translucent chat panels without
+    /// eroding thin CJK strokes or anti-aliasing. Set to `0` to disable.
+    pub min_cluster_fg_contrast: i32,
+    /// Discard ultra-thin text slivers (`<= 2` ds px tall) clipped at the top or bottom border
+    /// of the capture region (default `true`).
+    pub drop_clipped_edge_slivers: bool,
     /// Enable opaque speech-bubble detection (default `true`).
     /// Disabling on bubble-less chats (e.g., LoL, WoW, RS3) further reduces latency.
     pub enable_bubbles: bool,
@@ -81,6 +89,12 @@ pub struct FilterConfig {
     pub bubble_color_tolerance: i32,
     /// Maximum allowed per-channel standard deviation inside a uniform UI bubble fill.
     pub max_bubble_color_std: f32,
+    /// Minimum directional luminance separation from `bg_luma` required for border-touching
+    /// speech bubble candidates (`bubble_luma >= bg_luma + delta` on dark backdrops,
+    /// `<= bg_luma - delta` on light; default `18`). Prevents dark/shadowed background patches
+    /// at the crop edges from being misclassified as bubbles while preserving interior dark-grey
+    /// bubbles even over brighter translucent scenes.
+    pub min_bubble_luma_delta: i32,
     /// Minimum bounding-box fill ratio to accept a compact speech bubble (default `0.58`).
     pub min_bubble_fill_ratio: f32,
     /// Minimum area fraction (`width * height`) to accept an opaque bubble or highlight banner.
@@ -111,9 +125,12 @@ impl Default for FilterConfig {
             override_opaque_rgb: None,
             enable_speckle_filter: true,
             speckle_min_word_ratio: 0.00004,
+            min_cluster_fg_contrast: 68,
+            drop_clipped_edge_slivers: true,
             enable_bubbles: true,
             bubble_color_tolerance: 6,
             max_bubble_color_std: 3.0,
+            min_bubble_luma_delta: 18,
             min_bubble_fill_ratio: 0.58,
             min_bubble_ratio: 0.0012,
             max_bubble_ratio: 0.25,
@@ -152,6 +169,12 @@ impl FilterConfig {
             0.00002 + (t / 0.5) * 0.00002
         } else {
             0.00004 + ((t - 0.5) / 0.5) * 0.00006
+        };
+        // 0.0 -> 45, 0.5 -> 68, 1.0 -> 96
+        cfg.min_cluster_fg_contrast = if t <= 0.5 {
+            (45.0 + (t / 0.5) * 23.0).round() as i32
+        } else {
+            (68.0 + ((t - 0.5) / 0.5) * 28.0).round() as i32
         };
         cfg
     }
@@ -439,12 +462,13 @@ impl ChatOpaqueFilter {
             band_ds_rows,
             strong_thr,
             soft_thr,
+            bg_luma,
             format,
             is_dark_bg,
             threads,
         );
 
-        // 3b. Isolated-speckle suppression on the `ds` grid
+        // 3b. Isolated-speckle & dim ghost-text suppression on the `ds` grid
         if self.config.enable_speckle_filter {
             self.suppress_isolated_speckles_ds();
         } else {
@@ -466,7 +490,7 @@ impl ChatOpaqueFilter {
 
         // 4. Generic opaque speech-bubble detection + morphological opening on `ds`
         if self.config.enable_bubbles {
-            self.detect_opaque_bubbles_ds(bg_med);
+            self.detect_opaque_bubbles_ds(bg_med, bg_luma, is_dark_bg);
         }
 
         // 4b. Preserve horizontal highlight/megaphone banners containing inverted-contrast text
@@ -590,6 +614,8 @@ impl ChatOpaqueFilter {
         let rx = (w / 90).clamp(2, 8);
         let ry = (h / 200).clamp(1, 3);
         let min_word_px = ((n as f32 * self.config.speckle_min_word_ratio) as usize).max(4);
+        let min_fg_contrast = self.config.min_cluster_fg_contrast;
+        let drop_edge_slivers = self.config.drop_clipped_edge_slivers;
 
         dilate_box_row_major(
             &self.ds_tc_raw,
@@ -618,13 +644,31 @@ impl ChatOpaqueFilter {
                 self.stack.push((sx as u16, sy as u16));
 
                 let mut raw_cnt = 0usize;
+                let mut in_cb_cnt = 0usize;
+                let mut peak1 = 0i32;
+                let mut peak2 = 0i32;
+                let (mut raw_min_y, mut raw_max_y) = (h, 0usize);
                 while let Some((cx, cy)) = self.stack.pop() {
                     let x = cx as usize;
                     let y = cy as usize;
                     let idx = y * w + x;
                     self.comp_coords.push((cx, cy));
-                    if self.ds_tc_raw[idx] != 0 {
+                    let tc_val = self.ds_tc_raw[idx];
+                    if tc_val != 0 {
                         raw_cnt += 1;
+                        raw_min_y = raw_min_y.min(y);
+                        raw_max_y = raw_max_y.max(y);
+                        if self.ds_in_cb[idx] != 0 {
+                            in_cb_cnt += 1;
+                        } else {
+                            let delta = tc_val as i32;
+                            if delta > peak1 {
+                                peak2 = peak1;
+                                peak1 = delta;
+                            } else if delta > peak2 {
+                                peak2 = delta;
+                            }
+                        }
                     }
                     if x > 0 && self.ds_dil_out[idx - 1] != 0 && self.ds_visited[idx - 1] == 0 {
                         self.ds_visited[idx - 1] = 1;
@@ -644,7 +688,18 @@ impl ChatOpaqueFilter {
                     }
                 }
 
-                if self.comp_coords.len() >= min_word_px * 3 && raw_cnt >= min_word_px {
+                let is_clipped_sliver = drop_edge_slivers
+                    && raw_cnt > 0
+                    && (raw_min_y <= 1 || raw_max_y + 2 >= h)
+                    && (raw_max_y - raw_min_y + 1) <= 2;
+                let passes_fg_contrast =
+                    min_fg_contrast <= 0 || in_cb_cnt > 0 || peak2 >= min_fg_contrast;
+
+                if self.comp_coords.len() >= min_word_px * 3
+                    && raw_cnt >= min_word_px
+                    && passes_fg_contrast
+                    && !is_clipped_sliver
+                {
                     for &(cx, cy) in &self.comp_coords {
                         let idx = (cy as usize) * w + (cx as usize);
                         self.ds_word_keep[idx] = 1;
@@ -657,7 +712,7 @@ impl ChatOpaqueFilter {
         }
     }
 
-    fn detect_opaque_bubbles_ds(&mut self, bg_med: [i32; 3]) {
+    fn detect_opaque_bubbles_ds(&mut self, bg_med: [i32; 3], bg_luma: i32, is_dark_bg: bool) {
         let w = self.ds_w;
         let h = self.ds_h;
         let n = w * h;
@@ -737,6 +792,12 @@ impl ChatOpaqueFilter {
                     self.ds_bubble_visited[seed] = 1;
                     continue;
                 }
+                let seed_luma = (77 * sr + 150 * sg + 29 * sb) >> 8;
+                let luma_sep = if is_dark_bg {
+                    seed_luma - bg_luma
+                } else {
+                    bg_luma - seed_luma
+                };
 
                 self.comp_coords.clear();
                 self.stack.clear();
@@ -839,7 +900,11 @@ impl ChatOpaqueFilter {
                     self.sub_mask[ly * bw + lx] = 1;
                 }
 
-                let clipped_vert = min_y == 0 || max_y + 1 == h;
+                let clipped_vert = min_y <= 3 || max_y + 4 >= h;
+                let touches_border = clipped_vert || min_x == 0 || max_x + 1 == w;
+                if touches_border && luma_sep < self.config.min_bubble_luma_delta {
+                    continue;
+                }
                 if clipped_vert {
                     close_horizontal_border_gaps(&mut self.sub_mask[..sub_n], bw, bh, max_border_gap);
                 }
@@ -926,7 +991,9 @@ impl ChatOpaqueFilter {
                 let fill_ratio = (filled_area as f32) / ((cbw * cbh) as f32);
                 let min_text = ((filled_area * 2) / 100).max(4);
 
-                if fill_ratio >= self.config.min_bubble_fill_ratio && text_total >= min_text && (text_in_holes >= 4 || clipped_vert)
+                if fill_ratio >= self.config.min_bubble_fill_ratio
+                    && text_total >= min_text
+                    && (text_in_holes >= 4 || clipped_vert)
                 {
                     for ly in 0..bh {
                         let global_row = (min_y + ly) * w + min_x;
@@ -1178,6 +1245,7 @@ fn classify_parallel(
     band_ds_rows: usize,
     strong_thr: i32,
     soft_thr: i32,
+    bg_luma: i32,
     format: PixelFormat,
     is_dark_bg: bool,
     threads: usize,
@@ -1185,27 +1253,27 @@ fn classify_parallel(
     match (format, is_dark_bg) {
         (PixelFormat::Rgba, true) => classify_dispatch::<4, 0, 1, 2, true>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
         (PixelFormat::Rgba, false) => classify_dispatch::<4, 0, 1, 2, false>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
         (PixelFormat::Bgra, true) => classify_dispatch::<4, 2, 1, 0, true>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
         (PixelFormat::Bgra, false) => classify_dispatch::<4, 2, 1, 0, false>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
         (PixelFormat::Rgb, true) => classify_dispatch::<3, 0, 1, 2, true>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
         (PixelFormat::Rgb, false) => classify_dispatch::<3, 0, 1, 2, false>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            band_1x_rows, band_ds_rows, strong_thr, soft_thr, threads,
+            band_1x_rows, band_ds_rows, strong_thr, soft_thr, bg_luma, threads,
         ),
     }
 }
@@ -1225,12 +1293,13 @@ fn classify_dispatch<const STRIDE: usize, const R: usize, const G: usize, const 
     band_ds_rows: usize,
     strong_thr: i32,
     soft_thr: i32,
+    bg_luma: i32,
     threads: usize,
 ) {
     if threads <= 1 {
         classify_band::<STRIDE, R, G, B, DARK>(
             data, ds_blur, ds_in_cb, flags_1x, ds_tc_raw, ds_sec_strong, width, dw, shift,
-            strong_thr, soft_thr,
+            strong_thr, soft_thr, bg_luma,
         );
         return;
     }
@@ -1251,6 +1320,7 @@ fn classify_dispatch<const STRIDE: usize, const R: usize, const G: usize, const 
             s.spawn(move || {
                 classify_band::<STRIDE, R, G, B, DARK>(
                     d_c, b_c, cb_c, f_c, tc_c, sec_c, width, dw, shift, strong_thr, soft_thr,
+                    bg_luma,
                 );
             });
         }
@@ -1270,6 +1340,7 @@ fn classify_band<const STRIDE: usize, const R: usize, const G: usize, const B: u
     shift: usize,
     strong_thr: i32,
     soft_thr: i32,
+    bg_luma: i32,
 ) {
     let scale = 1usize << shift;
     let row_bytes = width * STRIDE;
@@ -1295,7 +1366,7 @@ fn classify_band<const STRIDE: usize, const R: usize, const G: usize, const B: u
             let bb = blur_row[bo + 2] as i32;
             let in_cb = in_cb_row[dx] != 0;
 
-            let mut any_core = 0u8;
+            let mut cell_peak = 0u8;
             let mut any_sec = 0u8;
 
             let px_slice = &data_row[x * STRIDE..x_end * STRIDE];
@@ -1327,10 +1398,17 @@ fn classify_band<const STRIDE: usize, const R: usize, const G: usize, const B: u
                     }
                 }
                 *fl = f;
-                any_core |= f & 1;
+                if (f & 1) != 0 {
+                    let fg_delta = if DARK {
+                        ri.max(gi).max(bi) - bg_luma
+                    } else {
+                        bg_luma - ri.min(gi).min(bi)
+                    };
+                    cell_peak = cell_peak.max(fg_delta.clamp(1, 255) as u8);
+                }
             }
-            if any_core != 0 {
-                tc_row[dx] = 1;
+            if cell_peak != 0 && cell_peak > tc_row[dx] {
+                tc_row[dx] = cell_peak;
             }
             if any_sec != 0 {
                 sec_row[dx] = 1;
@@ -1894,5 +1972,39 @@ mod tests {
         );
         assert_eq!(&light_frame[0..4], &[255, 255, 255, 255]);
         assert_eq!(&light_frame[text_px..text_px + 4], &[25, 30, 35, 255]);
+    }
+
+    #[test]
+    fn dim_background_ghost_text_is_removed_while_real_text_survives() {
+        let (w, h) = (160usize, 100usize);
+        let mut filter = ChatOpaqueFilter::new(FilterConfig::default());
+
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[38, 35, 59, 255]);
+        }
+        // Dim background ghost text (exceeds local threshold ~36, but stays low vs bg_luma=38)
+        for y in 20..26 {
+            for x in 20..80 {
+                let i = (y * w + x) * 4;
+                frame[i..i + 4].copy_from_slice(&[78, 78, 88, 255]);
+            }
+        }
+        // Real foreground chat text
+        for y in 60..66 {
+            for x in 20..80 {
+                let i = (y * w + x) * 4;
+                frame[i..i + 4].copy_from_slice(&[205, 205, 210, 255]);
+            }
+        }
+
+        assert_eq!(
+            filter.filter_rgba_in_place(&mut frame, w, h),
+            BackdropPolarity::Dark
+        );
+        let ghost_px = (23 * w + 50) * 4;
+        assert_eq!(&frame[ghost_px..ghost_px + 4], &[0, 0, 0, 255]);
+        let real_px = (63 * w + 50) * 4;
+        assert_eq!(&frame[real_px..real_px + 4], &[205, 205, 210, 255]);
     }
 }
