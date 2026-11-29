@@ -4,6 +4,20 @@ Filtro genérico en Rust **sin dependencias externas** para convertir fondos sem
 
 ![alt text](filter_demo.png "Result demo")
 
+## Benchmark (promedio de 5 ejecuciones · 260 muestras)
+
+**Latencia media normalizada: `0.25 ms` por `100×100 px` (10,000 px²)** · Promedio global: **`6.83 ms`** (`p50: 6.78 ms` · `p90: 8.91 ms` · `p95: 9.87 ms` · `min: 3.52 ms`).
+
+| Imagen | Resolución | promedio | p50 | p90 | p95 | ms / 100×100 px |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `input_1.png` | 621×577 | 5.05 ms | 4.74 ms | 7.07 ms | 8.35 ms | 0.14 ms |
+| `input_2.png` | 680×251 | 7.30 ms | 7.05 ms | 8.18 ms | 8.64 ms | 0.43 ms |
+| `input_3.png` | 664×631 | 6.49 ms | 6.20 ms | 7.69 ms | 9.03 ms | 0.15 ms |
+| `input_4.png` | 639×226 | 8.48 ms | 8.31 ms | 9.95 ms | 10.15 ms | 0.59 ms |
+| **Global (52×5)** | **~273k px/img** | **6.83 ms** | **6.78 ms** | **8.91 ms** | **9.87 ms** | **0.25 ms** |
+
+*Los percentiles y el mínimo son promedios de los valores informados en cada ejecución.*
+
 ## Características
 
 - **Polaridad automática:** rellena con negro (`#000000`) en fondos traslúcidos oscuros o blanco (`#FFFFFF`) en fondos blanquecinos para maximizar el contraste del OCR.
@@ -64,4 +78,4 @@ cargo test
 cargo run --release
 ```
 
-El programa mide al menos 50 ejecuciones (`avg`, `p50`, `p90`, `p95`) y guarda los resultados concatenados de izquierda a derecha en `output.png`. En pruebas con 4 juegos (52 muestras), promedió ~11–12 ms en recortes estándar y 19.4 ms global.
+El programa mide al menos 50 ejecuciones (`avg`, `p50`, `p90`, `p95`) y guarda los resultados concatenados de izquierda a derecha en `output.png`.
