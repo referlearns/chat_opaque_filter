@@ -2,7 +2,7 @@
 
 Filtro genérico en Rust **sin dependencias externas** para convertir fondos semi-traslúcidos de chats en videojuegos o apps en un fondo opaco de alto contraste (`#000000` o `#FFFFFF`).
 
-
+![alt text](filter_demo.png "Result demo")
 
 ## Características
 
